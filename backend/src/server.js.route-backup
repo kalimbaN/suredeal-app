@@ -1,0 +1,1924 @@
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const dotenv = require('dotenv');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { Pool } = require('pg');
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5001;
+
+const pool = new Pool({
+  host: process.env.DB_HOST || 'localhost',
+  port: parseInt(process.env.DB_PORT || '5432'),
+  database: process.env.DB_NAME || 'mydb',
+  user: process.env.DB_USER || 'postgres',
+  password: process.env.DB_PASSWORD || 'postgres',
+});
+
+let dbConnected = false;
+
+async function testDatabaseConnection() {
+  try {
+    const client = await pool.connect();
+    await client.query('SELECT NOW()');
+    client.release();
+    dbConnected = true;
+    console.log('✅ Database connected successfully!');
+  } catch (err) {
+    dbConnected = false;
+    console.error('❌ Database connection error:', err.message);
+  }
+}
+
+testDatabaseConnection();
+
+app.use(helmet());
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(morgan('dev'));
+
+// ============================================
+// AUTH MIDDLEWARE
+// ============================================
+
+const protect = async (req, res, next) => {
+  try {
+    let token;
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+      token = req.headers.authorization.split(' ')[1];
+    }
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Not authorized' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'connect250-secret-key');
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(401).json({ success: false, message: 'Token failed' });
+  }
+};
+
+const restrictTo = (...roles) => {
+  return (req, res, next) => {
+    const userRoles = req.user.roles || [req.user.user_type];
+    const hasRole = roles.some(role => userRoles.includes(role));
+    if (!hasRole) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    next();
+  };
+};
+
+// ============================================
+// HEALTH & ROOT
+// ============================================
+
+app.get('/health', (req, res) => {
+  res.json({ success: true, status: 'ok', database: dbConnected ? 'connected' : 'disconnected' });
+});
+
+app.get('/', (req, res) => {
+  res.json({ success: true, name: 'Connect250 API' });
+});
+
+// ============================================
+// AUTH ROUTES
+// ============================================
+
+function generateAccountNumber(userType) {
+  const prefix = userType === 'buyer' ? 'OR' : 'AG';
+  const timestamp = Date.now().toString().slice(-8);
+  const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
+  return `${prefix}-${timestamp}${random}`;
+}
+
+app.post('/api/v1/auth/register', async (req, res) => {
+  try {
+    const { email, phone, password, full_name, user_type } = req.body;
+    
+    const existing = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    if (existing.rows.length > 0) {
+      return res.status(400).json({ success: false, message: 'User already exists' });
+    }
+    
+    let accountNumber;
+    let isUnique = false;
+    while (!isUnique) {
+      accountNumber = generateAccountNumber(user_type || 'buyer');
+      const check = await pool.query('SELECT id FROM users WHERE account_number = $1', [accountNumber]);
+      if (check.rows.length === 0) {
+        isUnique = true;
+      }
+    }
+    
+    const hashedPassword = await bcrypt.hash(password, 10);
+    
+    const result = await pool.query(
+      `INSERT INTO users (email, phone, password_hash, full_name, user_type, account_number, is_verified, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, true, true)
+       RETURNING id, email, full_name, user_type, account_number, created_at`,
+      [email, phone, hashedPassword, full_name, user_type || 'buyer', accountNumber]
+    );
+    
+    const user = result.rows[0];
+    
+    await pool.query(`INSERT INTO user_profiles (user_id, bio) VALUES ($1, $2)`, [user.id, '']);
+    
+    const token = jwt.sign(
+      { id: user.id, email: user.email, user_type: user.user_type },
+      process.env.JWT_SECRET || 'secret',
+      { expiresIn: '7d' }
+    );
+    
+    res.json({ success: true, message: 'Registration successful', user, token });
+  } catch (error) {
+    console.error('Registration error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/v1/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const result = await pool.query('SELECT id, email, full_name, password_hash, user_type, account_number FROM users WHERE email = $1', [email]);
+    if (result.rows.length === 0) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+    const user = result.rows[0];
+    const isValid = await bcrypt.compare(password, user.password_hash);
+    if (!isValid) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+    const rolesResult = await pool.query('SELECT role FROM user_roles WHERE user_id = $1', [user.id]);
+    const roles = rolesResult.rows.map(r => r.role);
+    const token = jwt.sign({ id: user.id, email: user.email, user_type: user.user_type, roles }, process.env.JWT_SECRET || 'secret', { expiresIn: '7d' });
+    
+    res.json({ 
+      success: true, 
+      token, 
+      user: { 
+        id: user.id, 
+        email: user.email, 
+        full_name: user.full_name, 
+        user_type: user.user_type,
+        account_number: user.account_number,
+        roles
+      } 
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// CATEGORY ROUTES (MUST BE BEFORE /listings/:id)
+// ============================================
+
+app.get('/api/v1/categories', async (req, res) => {
+  const result = await pool.query('SELECT id, name, slug, icon FROM main_categories WHERE is_active = true');
+  res.json({ success: true, categories: result.rows });
+});
+
+app.get('/api/v1/categories/with-counts', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT 
+        mc.id, 
+        mc.name, 
+        mc.slug, 
+        mc.icon,
+        mc.is_featured,
+        COALESCE(COUNT(l.id), 0) as listing_count,
+        COALESCE(SUM(l.view_count), 0) as total_views
+      FROM main_categories mc
+      LEFT JOIN listings l ON l.main_category_id = mc.id AND l.status = 'active'
+      WHERE mc.is_active = true
+      GROUP BY mc.id
+      ORDER BY 
+        CASE WHEN mc.is_featured THEN 0 ELSE 1 END,
+        listing_count DESC
+    `);
+    
+    res.json({ 
+      success: true, 
+      categories: result.rows,
+      total_categories: result.rows.length 
+    });
+  } catch (error) {
+    console.error('Categories with counts error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/featured', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT mc.id, mc.name, mc.slug, mc.icon, COUNT(l.id) as listing_count
+       FROM main_categories mc
+       LEFT JOIN listings l ON l.main_category_id = mc.id AND l.status = 'active'
+       WHERE mc.is_active = true AND mc.is_featured = true
+       GROUP BY mc.id
+       ORDER BY mc.display_order ASC
+       LIMIT 6`
+    );
+    
+    res.json({ success: true, categories: result.rows });
+  } catch (error) {
+    console.error('Featured categories error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/popular', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT mc.id, mc.name, mc.slug, mc.icon, COUNT(l.id) as listing_count
+       FROM main_categories mc
+       LEFT JOIN listings l ON l.main_category_id = mc.id AND l.status = 'active'
+       WHERE mc.is_active = true
+       GROUP BY mc.id
+       ORDER BY listing_count DESC
+       LIMIT 6`
+    );
+    
+    res.json({ success: true, categories: result.rows });
+  } catch (error) {
+    console.error('Popular categories error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/:slug', async (req, res) => {
+  try {
+    const { slug } = req.params;
+    
+    const categoryResult = await pool.query(
+      'SELECT id, name, slug, icon, description FROM main_categories WHERE slug = $1 AND is_active = true',
+      [slug]
+    );
+    
+    if (categoryResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Category not found' });
+    }
+    
+    const category = categoryResult.rows[0];
+    
+    const subResult = await pool.query(
+      'SELECT id, name, slug FROM subcategories WHERE main_category_id = $1 AND is_active = true ORDER BY name',
+      [category.id]
+    );
+    
+    const listingsResult = await pool.query(
+      `SELECT l.id, l.title, l.description, l.price, l.view_count, l.created_at, u.full_name as seller_name 
+       FROM listings l 
+       LEFT JOIN users u ON l.user_id = u.id 
+       WHERE l.main_category_id = $1 AND l.status = 'active' 
+       ORDER BY l.created_at DESC 
+       LIMIT 20`,
+      [category.id]
+    );
+    
+    res.json({
+      success: true,
+      category: {
+        ...category,
+        subcategories: subResult.rows,
+        listing_count: listingsResult.rows.length
+      },
+      listings: listingsResult.rows
+    });
+  } catch (error) {
+    console.error('Category by slug error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/with-subcategories', async (req, res) => {
+  try {
+    const categoriesResult = await pool.query(
+      'SELECT id, name, slug, icon FROM main_categories WHERE is_active = true ORDER BY name'
+    );
+    
+    const categoriesWithSubs = [];
+    for (const category of categoriesResult.rows) {
+      const subResult = await pool.query(
+        'SELECT id, name, slug FROM subcategories WHERE main_category_id = $1 AND is_active = true ORDER BY name',
+        [category.id]
+      );
+      categoriesWithSubs.push({ ...category, subcategories: subResult.rows });
+    }
+    
+    res.json({ success: true, categories: categoriesWithSubs });
+  } catch (error) {
+    console.error('Categories with subcategories error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/subcategories/:slug', async (req, res) => {
+  try {
+    const { slug } = req.params;
+    
+    const subResult = await pool.query(
+      `SELECT sc.id, sc.name, sc.slug, sc.icon, 
+              mc.id as category_id, mc.name as category_name
+       FROM subcategories sc 
+       JOIN main_categories mc ON sc.main_category_id = mc.id 
+       WHERE sc.slug = $1 AND sc.is_active = true`,
+      [slug]
+    );
+    
+    if (subResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Subcategory not found' });
+    }
+    
+    const subcategory = subResult.rows[0];
+    
+    const listingsResult = await pool.query(
+      `SELECT l.id, l.title, l.description, l.price, l.view_count, l.created_at, u.full_name as seller_name 
+       FROM listings l 
+       LEFT JOIN users u ON l.user_id = u.id 
+       WHERE l.main_category_id = $1 AND l.status = 'active' 
+       ORDER BY l.created_at DESC 
+       LIMIT 20`,
+      [subcategory.category_id]
+    );
+    
+    res.json({
+      success: true,
+      subcategory: {
+        id: subcategory.id,
+        name: subcategory.name,
+        slug: subcategory.slug,
+        icon: subcategory.icon,
+        category: {
+          id: subcategory.category_id,
+          name: subcategory.category_name
+        }
+      },
+      listings: listingsResult.rows,
+      listing_count: listingsResult.rows.length
+    });
+  } catch (error) {
+    console.error('Subcategory by slug error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/:categoryId/subcategories', async (req, res) => {
+  const result = await pool.query('SELECT id, name, slug FROM subcategories WHERE main_category_id = $1 ORDER BY display_order', [req.params.categoryId]);
+  res.json({ success: true, subcategories: result.rows });
+});
+
+// ============================================
+// LOCATION ROUTES
+// ============================================
+
+app.get('/api/v1/locations/provinces', async (req, res) => {
+  const result = await pool.query('SELECT id, name, code FROM provinces ORDER BY name');
+  res.json({ success: true, provinces: result.rows });
+});
+
+app.get('/api/v1/locations/provinces/:provinceId/districts', async (req, res) => {
+  const result = await pool.query('SELECT id, name, code FROM districts WHERE province_id = $1 ORDER BY name', [req.params.provinceId]);
+  res.json({ success: true, districts: result.rows });
+});
+
+// ============================================
+// LISTINGS ROUTES
+// ============================================
+
+app.get('/api/v1/listings', async (req, res) => {
+  try {
+    const result = await pool.query(`SELECT l.*, u.full_name as seller_name, mc.name as category_name FROM listings l LEFT JOIN users u ON l.user_id = u.id LEFT JOIN main_categories mc ON l.main_category_id = mc.id WHERE l.status = 'active' ORDER BY l.created_at DESC LIMIT 20`);
+    res.json({ success: true, listings: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/listings/nearby', async (req, res) => {
+  try {
+    const { lat, lng, radius = 10 } = req.query;
+    
+    if (!lat || !lng) {
+      return res.status(400).json({ success: false, message: 'Latitude and longitude are required' });
+    }
+    
+    const result = await pool.query(`
+      SELECT 
+        l.*,
+        u.full_name as seller_name,
+        mc.name as category_name,
+        (
+          6371 * acos(
+            cos(radians($1)) * cos(radians(latitude)) * 
+            cos(radians(longitude) - radians($2)) + 
+            sin(radians($1)) * sin(radians(latitude))
+          )
+        ) AS distance_km
+      FROM listings l
+      JOIN users u ON l.user_id = u.id
+      JOIN main_categories mc ON l.main_category_id = mc.id
+      WHERE l.status = 'active'
+        AND latitude IS NOT NULL 
+        AND longitude IS NOT NULL
+        AND (
+          6371 * acos(
+            cos(radians($1)) * cos(radians(latitude)) * 
+            cos(radians(longitude) - radians($2)) + 
+            sin(radians($1)) * sin(radians(latitude))
+          )
+        ) < $3
+      ORDER BY distance_km
+      LIMIT 50
+    `, [lat, lng, radius]);
+    
+    res.json({ success: true, count: result.rows.length, listings: result.rows });
+  } catch (error) {
+    console.error('Nearby search error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/listings/:id', async (req, res) => {
+  try {
+    const result = await pool.query(`SELECT l.*, u.full_name as seller_name, mc.name as category_name FROM listings l LEFT JOIN users u ON l.user_id = u.id LEFT JOIN main_categories mc ON l.main_category_id = mc.id WHERE l.id = $1`, [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Not found' });
+    await pool.query('UPDATE listings SET view_count = view_count + 1 WHERE id = $1', [req.params.id]);
+    res.json({ success: true, listing: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/listings/:id/distance', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { user_lat, user_lng } = req.query;
+    
+    if (!user_lat || !user_lng) {
+      return res.status(400).json({ success: false, message: 'User location required' });
+    }
+    
+    const result = await pool.query(`
+      SELECT 
+        id, title, latitude, longitude,
+        (
+          6371 * acos(
+            cos(radians($1)) * cos(radians(latitude)) * 
+            cos(radians(longitude) - radians($2)) + 
+            sin(radians($1)) * sin(radians(latitude))
+          )
+        ) AS distance_km
+      FROM listings
+      WHERE id = $3 AND latitude IS NOT NULL AND longitude IS NOT NULL
+    `, [user_lat, user_lng, id]);
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found or no coordinates' });
+    }
+    
+    res.json({ success: true, distance_km: Math.round(result.rows[0].distance_km * 10) / 10, listing: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * POST /api/v1/listings
+ * Create a new listing (pending admin activation)
+ */
+app.post('/api/v1/listings', protect, async (req, res) => {
+  try {
+    const { 
+      title, 
+      description, 
+      price, 
+      main_category_id,
+      subcategory_id,
+      province_id, 
+      district_id, 
+      duration_days,
+      expires_at,
+      custom_fields,
+      hourly_rate,
+      latitude,
+      longitude
+    } = req.body;
+    
+    const userId = req.user.id;
+    
+    // IMPORTANT: Get the listing fee and default duration from category_pricing
+    const pricingResult = await pool.query(
+      `SELECT fee_amount, duration_days 
+       FROM category_pricing 
+       WHERE main_category_id = $1 
+         AND pricing_type = 'listing_fee' 
+         AND is_active = true 
+       ORDER BY id DESC LIMIT 1`,
+      [main_category_id]
+    );
+    
+    // Set listing fee from category pricing or default to 2000
+    let listingFee = 2000;
+    let finalDurationDays = duration_days || 14;
+    
+    if (pricingResult.rows.length > 0) {
+      listingFee = parseFloat(pricingResult.rows[0].fee_amount);
+      // Use category's default duration if user didn't specify
+      if (!duration_days && pricingResult.rows[0].duration_days) {
+        finalDurationDays = pricingResult.rows[0].duration_days;
+      }
+    }
+    
+    // Calculate expires_at if not provided
+    let finalExpiresAt = expires_at;
+    if (!finalExpiresAt) {
+      const expDate = new Date();
+      expDate.setDate(expDate.getDate() + finalDurationDays);
+      finalExpiresAt = expDate;
+    }
+    
+    // Insert listing with pending_activation status
+    const result = await pool.query(
+      `INSERT INTO listings (
+        user_id, main_category_id, title, description, price, 
+        province_id, district_id, duration_days, expires_at, 
+        status, listing_fee, custom_fields, latitude, longitude
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending_activation', $10, $11, $12, $13)
+      RETURNING id, title, listing_fee, latitude, longitude`,
+      [userId, main_category_id, title, description, price, 
+       province_id, district_id, finalDurationDays, finalExpiresAt, 
+       listingFee, JSON.stringify(custom_fields || {}), 
+       latitude || null, longitude || null]
+    );
+    
+    const listing = result.rows[0];
+    
+    res.json({ 
+      success: true, 
+      message: 'Listing created. Awaiting admin activation.',
+      listing: {
+        id: listing.id,
+        title: listing.title,
+        fee_amount: parseFloat(listing.listing_fee),
+        status: 'pending_activation',
+        latitude: listing.latitude,
+        longitude: listing.longitude
+      }
+    });
+    
+  } catch (error) {
+    console.error('Listing creation error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * PUT /api/v1/listings/:id
+ * Update an existing listing (only for active listings)
+ */
+app.put('/api/v1/listings/:id', protect, async (req, res) => {
+  try {
+    const listingId = req.params.id;
+    const userId = req.user.id;
+    const { 
+      title, 
+      description, 
+      price, 
+      province_id, 
+      district_id, 
+      duration_days, 
+      custom_fields,
+      latitude,
+      longitude 
+    } = req.body;
+    
+    // Verify listing belongs to user and is active
+    const listingCheck = await pool.query(
+      'SELECT id, user_id, status, custom_fields FROM listings WHERE id = $1',
+      [listingId]
+    );
+    
+    if (listingCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    if (listingCheck.rows[0].user_id !== userId) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    
+    if (listingCheck.rows[0].status !== 'active') {
+      return res.status(400).json({ success: false, message: 'Only active listings can be edited' });
+    }
+    
+    // Calculate new expiration date if duration changed
+    let expiresAt = null;
+    if (duration_days) {
+      const expDate = new Date();
+      expDate.setDate(expDate.getDate() + duration_days);
+      expiresAt = expDate;
+    }
+    
+    // Merge existing custom_fields with updates
+    const currentFields = listingCheck.rows[0].custom_fields || {};
+    const updatedFields = { ...currentFields, ...custom_fields };
+    
+    const result = await pool.query(
+      `UPDATE listings 
+       SET title = COALESCE($1, title),
+           description = COALESCE($2, description),
+           price = COALESCE($3, price),
+           province_id = COALESCE($4, province_id),
+           district_id = COALESCE($5, district_id),
+           duration_days = COALESCE($6, duration_days),
+           expires_at = COALESCE($7, expires_at),
+           custom_fields = $8,
+           latitude = COALESCE($9, latitude),
+           longitude = COALESCE($10, longitude),
+           updated_at = NOW()
+       WHERE id = $11
+       RETURNING id, title, status, latitude, longitude`,
+      [title, description, price, province_id, district_id, duration_days, expiresAt, JSON.stringify(updatedFields), latitude || null, longitude || null, listingId]
+    );
+    
+    res.json({
+      success: true,
+      message: 'Listing updated successfully',
+      listing: result.rows[0]
+    });
+    
+  } catch (error) {
+    console.error('Update listing error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+// ============================================
+// PHOTO UPLOAD ENDPOINTS (CLOUDINARY)
+// ============================================
+
+const cloudinaryService = require('./services/cloudinaryService');
+
+/**
+ * POST /api/v1/listings/:id/upload-photos
+ * Upload photos for a listing
+ */
+app.post('/api/v1/listings/:id/upload-photos', protect, cloudinaryService.getMultipleUpload(5), async (req, res) => {
+  try {
+    const listingId = req.params.id;
+    const userId = req.user.id;
+    
+    // Verify listing belongs to user
+    const listingCheck = await pool.query(
+      'SELECT id, user_id, custom_fields FROM listings WHERE id = $1',
+      [listingId]
+    );
+    
+    if (listingCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    if (listingCheck.rows[0].user_id !== userId) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ success: false, message: 'No files uploaded' });
+    }
+    
+    // Upload to Cloudinary
+    const uploadResults = await cloudinaryService.uploadMultipleImages(
+      req.files,
+      'listings',
+      userId,
+      listingId
+    );
+    
+    // Store photo URLs in database
+    const photoUrls = uploadResults.map(result => ({
+      url: result.secure_url,
+      public_id: result.public_id,
+      width: result.width,
+      height: result.height,
+      format: result.format,
+      size: result.bytes,
+      uploaded_at: new Date().toISOString()
+    }));
+    
+    // Update listings custom_fields
+    const currentFields = listingCheck.rows[0].custom_fields || {};
+    const existingPhotos = currentFields.photos || [];
+    const allPhotos = [...existingPhotos, ...photoUrls];
+    
+    await pool.query(
+      'UPDATE listings SET custom_fields = $1 WHERE id = $2',
+      [JSON.stringify({ ...currentFields, photos: allPhotos }), listingId]
+    );
+    
+    res.json({
+      success: true,
+      message: `${uploadResults.length} photo(s) uploaded successfully`,
+      photos: photoUrls
+    });
+    
+  } catch (error) {
+    console.error('Photo upload error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * DELETE /api/v1/listings/:listingId/photos/:photoIndex
+ * Delete a specific photo from a listing
+ */
+app.delete('/api/v1/listings/:listingId/photos/:photoIndex', protect, async (req, res) => {
+  try {
+    const { listingId, photoIndex } = req.params;
+    const userId = req.user.id;
+    
+    // Verify listing belongs to user
+    const listingCheck = await pool.query(
+      'SELECT id, user_id, custom_fields FROM listings WHERE id = $1',
+      [listingId]
+    );
+    
+    if (listingCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    if (listingCheck.rows[0].user_id !== userId) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    
+    const currentFields = listingCheck.rows[0].custom_fields || {};
+    const photos = currentFields.photos || [];
+    const index = parseInt(photoIndex);
+    
+    if (index >= photos.length) {
+      return res.status(404).json({ success: false, message: 'Photo not found' });
+    }
+    
+    // Delete from Cloudinary
+    const photoToDelete = photos[index];
+    if (photoToDelete.public_id) {
+      await cloudinaryService.deleteImage(photoToDelete.public_id);
+    }
+    
+    // Remove from array
+    photos.splice(index, 1);
+    
+    await pool.query(
+      'UPDATE listings SET custom_fields = $1 WHERE id = $2',
+      [JSON.stringify({ ...currentFields, photos }), listingId]
+    );
+    
+    res.json({
+      success: true,
+      message: 'Photo deleted successfully'
+    });
+    
+  } catch (error) {
+    console.error('Photo delete error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * DELETE /api/v1/listings/:listingId/photos
+ * Delete all photos from a listing
+ */
+app.delete('/api/v1/listings/:listingId/photos', protect, async (req, res) => {
+  try {
+    const { listingId } = req.params;
+    const userId = req.user.id;
+    
+    // Verify listing belongs to user
+    const listingCheck = await pool.query(
+      'SELECT id, user_id, custom_fields FROM listings WHERE id = $1',
+      [listingId]
+    );
+    
+    if (listingCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    if (listingCheck.rows[0].user_id !== userId) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    
+    const currentFields = listingCheck.rows[0].custom_fields || {};
+    const photos = currentFields.photos || [];
+    
+    // Delete all from Cloudinary
+    const deletePromises = photos
+      .filter(photo => photo.public_id)
+      .map(photo => cloudinaryService.deleteImage(photo.public_id));
+    
+    await Promise.all(deletePromises);
+    
+    // Clear photos array
+    await pool.query(
+      'UPDATE listings SET custom_fields = $1 WHERE id = $2',
+      [JSON.stringify({ ...currentFields, photos: [] }), listingId]
+    );
+    
+    res.json({
+      success: true,
+      message: `${photos.length} photo(s) deleted successfully`
+    });
+    
+  } catch (error) {
+    console.error('Delete all photos error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * GET /api/v1/listings/:id/photos
+ * Get all photos for a listing
+ */
+app.get('/api/v1/listings/:id/photos', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const result = await pool.query(
+      'SELECT custom_fields FROM listings WHERE id = $1',
+      [id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    const customFields = result.rows[0].custom_fields || {};
+    const photos = customFields.photos || [];
+    
+    res.json({
+      success: true,
+      photos: photos,
+      count: photos.length
+    });
+    
+  } catch (error) {
+    console.error('Get photos error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Periodic check for expired listings (every hour)
+setInterval(async () => {
+  try {
+    await pool.query('SELECT check_and_update_listing_status()');
+    console.log('✅ Expired listings check completed');
+  } catch (error) {
+    console.error('Expiration check error:', error);
+  }
+}, 60 * 60 * 1000);
+
+/**
+ * GET /api/v1/listings/filter
+ * Filter listings by category, subcategory, price, location, etc.
+ */
+app.get('/api/v1/listings/filter', async (req, res) => {
+  try {
+    const {
+      main_category_id,
+      subcategory_id,
+      province_id,
+      district_id,
+      search_term,
+      min_price,
+      max_price,
+      sort_by = 'newest',
+      page = 1,
+      limit = 12
+    } = req.query;
+    
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    
+    let query = `
+      SELECT 
+        l.id,
+        l.title,
+        l.description,
+        l.price,
+        l.view_count,
+        l.created_at,
+        l.latitude,
+        l.longitude,
+        u.full_name as seller_name,
+        u.is_verified as seller_verified,
+        mc.name as category_name,
+        sc.name as subcategory_name,
+        p.name as province_name,
+        d.name as district_name,
+        COALESCE(up.rating, 0) as rating,
+        COALESCE(up.total_reviews, 0) as review_count
+      FROM listings l
+      LEFT JOIN users u ON l.user_id = u.id
+      LEFT JOIN main_categories mc ON l.main_category_id = mc.id
+      LEFT JOIN subcategories sc ON l.subcategory_id = sc.id
+      LEFT JOIN provinces p ON l.province_id = p.id
+      LEFT JOIN districts d ON l.district_id = d.id
+      LEFT JOIN user_profiles up ON u.id = up.user_id
+      WHERE l.status = 'active'
+    `;
+    
+    const params = [];
+    let paramIndex = 1;
+    
+    if (main_category_id) {
+      query += ` AND l.main_category_id = $${paramIndex}`;
+      params.push(main_category_id);
+      paramIndex++;
+    }
+    
+    if (subcategory_id) {
+      query += ` AND l.subcategory_id = $${paramIndex}`;
+      params.push(subcategory_id);
+      paramIndex++;
+    }
+    
+    if (province_id) {
+      query += ` AND l.province_id = $${paramIndex}`;
+      params.push(province_id);
+      paramIndex++;
+    }
+    
+    if (district_id) {
+      query += ` AND l.district_id = $${paramIndex}`;
+      params.push(district_id);
+      paramIndex++;
+    }
+    
+    if (search_term && search_term.trim()) {
+      query += ` AND (l.title ILIKE $${paramIndex} OR l.description ILIKE $${paramIndex})`;
+      params.push(`%${search_term.trim()}%`);
+      paramIndex++;
+    }
+    
+    if (min_price) {
+      query += ` AND l.price >= $${paramIndex}`;
+      params.push(min_price);
+      paramIndex++;
+    }
+    
+    if (max_price) {
+      query += ` AND l.price <= $${paramIndex}`;
+      params.push(max_price);
+      paramIndex++;
+    }
+    
+    // Sorting
+    switch(sort_by) {
+      case 'price_low':
+        query += ` ORDER BY l.price ASC NULLS LAST`;
+        break;
+      case 'price_high':
+        query += ` ORDER BY l.price DESC NULLS LAST`;
+        break;
+      case 'popular':
+        query += ` ORDER BY l.view_count DESC`;
+        break;
+      case 'newest':
+      default:
+        query += ` ORDER BY l.created_at DESC`;
+    }
+    
+    // Get total count
+    let countQuery = `
+      SELECT COUNT(DISTINCT l.id) as total
+      FROM listings l
+      WHERE l.status = 'active'
+    `;
+    const countParams = [...params];
+    let countIndex = 1;
+    
+    if (main_category_id) {
+      countQuery += ` AND l.main_category_id = $${countIndex}`;
+      countIndex++;
+    }
+    if (subcategory_id) {
+      countQuery += ` AND l.subcategory_id = $${countIndex}`;
+      countIndex++;
+    }
+    if (search_term && search_term.trim()) {
+      countQuery += ` AND (l.title ILIKE $${countIndex} OR l.description ILIKE $${countIndex})`;
+      countIndex++;
+    }
+    
+    const countResult = await pool.query(countQuery, countParams.slice(0, countIndex - 1));
+    const total = parseInt(countResult.rows[0].total);
+    
+    // Pagination
+    query += ` LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
+    params.push(parseInt(limit), offset);
+    
+    const result = await pool.query(query, params);
+    
+    res.json({
+      success: true,
+      listings: result.rows,
+      total: total,
+      page: parseInt(page),
+      limit: parseInt(limit),
+      totalPages: Math.ceil(total / parseInt(limit))
+    });
+    
+  } catch (error) {
+    console.error('Filter error:', error);
+    res.status(500).json({ success: false, message: error.message, listings: [] });
+  }
+});
+
+
+// ============================================
+// LEAD PURCHASE ENDPOINTS
+// ============================================
+
+app.post('/api/v1/listings/:id/purchase-lead', protect, async (req, res) => {
+  try {
+    const listingId = req.params.id;
+    const buyerId = req.user.id;
+    
+    const listingResult = await pool.query(`
+      SELECT l.*, u.email as provider_email, u.phone as provider_phone, u.full_name as provider_name,
+             mc.name as category_name
+      FROM listings l
+      JOIN users u ON l.user_id = u.id
+      JOIN main_categories mc ON l.main_category_id = mc.id
+      WHERE l.id = $1 AND l.status = 'active'
+    `, [listingId]);
+    
+    if (listingResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found or not active' });
+    }
+    
+    const listing = listingResult.rows[0];
+    const providerId = listing.user_id;
+    
+    if (providerId === buyerId) {
+      return res.status(400).json({ success: false, message: 'You cannot purchase a lead for your own listing' });
+    }
+    
+    const existingLead = await pool.query(`
+      SELECT id, status, lead_fee_paid FROM leads 
+      WHERE listing_id = $1 AND buyer_id = $2 
+      AND status NOT IN ('refunded', 'expired')
+    `, [listingId, buyerId]);
+    
+    if (existingLead.rows.length > 0) {
+      const existing = existingLead.rows[0];
+      if (existing.lead_fee_paid === false) {
+        return res.status(400).json({ success: false, message: 'You have already requested a lead for this listing. Please complete payment and wait for admin confirmation.' });
+      }
+      return res.status(400).json({ success: false, message: 'You have already purchased a lead for this listing' });
+    }
+    
+    const pricingResult = await pool.query(`
+      SELECT fee_amount FROM category_pricing 
+      WHERE main_category_id = $1 AND pricing_type = 'lead_fee' AND is_active = true 
+      ORDER BY id DESC LIMIT 1
+    `, [listing.main_category_id]);
+    
+    const leadFee = pricingResult.rows[0]?.fee_amount || 1000;
+    
+    const leadResult = await pool.query(`
+      INSERT INTO leads (listing_id, buyer_id, provider_id, lead_fee_amount, status, lead_fee_paid, provider_contact_unlocked)
+      VALUES ($1, $2, $3, $4, 'pending_payment', false, false)
+      RETURNING id
+    `, [listingId, buyerId, providerId, leadFee]);
+    
+    const leadId = leadResult.rows[0].id;
+    
+    await pool.query(`
+      INSERT INTO transactions (user_id, listing_id, lead_id, transaction_type, amount, status, payment_method)
+      VALUES ($1, $2, $3, 'lead_fee', $4, 'pending', 'mobile_money')
+    `, [buyerId, listingId, leadId, leadFee]);
+    
+    res.json({
+      success: true,
+      data: {
+        lead_id: leadId,
+        amount: leadFee,
+        amount_paid: 0,
+        provider_name: "Pending Admin Confirmation",
+        provider_contact: "Will be unlocked after payment confirmation",
+        status: 'pending',
+        message: 'Lead purchase initiated. Complete payment to unlock contact. Admin will confirm once payment is received.'
+      },
+      payment_instructions: {
+        method: 'Mobile Money',
+        provider: 'MTN/Airtel',
+        reference: `LEAD-${leadId}`,
+        steps: [
+          'Dial *182# for MTN or *898# for Airtel',
+          'Select "Pay"',
+          `Enter amount: ${leadFee} RWF`,
+          `Enter reference: LEAD-${leadId}`,
+          'Confirm payment',
+          'Contact admin with payment reference for confirmation'
+        ]
+      },
+      listing: {
+        id: listing.id,
+        title: listing.title,
+        provider_name: listing.provider_name
+      }
+    });
+  } catch (error) {
+    console.error('Purchase lead error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/listings/:id/lead-details', protect, async (req, res) => {
+  try {
+    const listingId = req.params.id;
+    const userId = req.user.id;
+    
+    const leadResult = await pool.query(`
+      SELECT l.*, li.title as listing_title, li.price as listing_price,
+             li.status as listing_status, 
+             mc.name as category_name,
+             u.full_name as provider_name, u.email as provider_email, u.phone as provider_phone
+      FROM leads l
+      JOIN listings li ON l.listing_id = li.id
+      JOIN users u ON li.user_id = u.id
+      JOIN main_categories mc ON li.main_category_id = mc.id
+      WHERE l.listing_id = $1 AND l.buyer_id = $2
+      ORDER BY l.id DESC LIMIT 1
+    `, [listingId, userId]);
+    
+    if (leadResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'No lead found for this listing' });
+    }
+    
+    const lead = leadResult.rows[0];
+    const isContactUnlocked = lead.lead_fee_paid === true && lead.provider_contact_unlocked === true;
+    
+    res.json({
+      success: true,
+      data: {
+        lead_id: lead.id,
+        amount: lead.lead_fee_amount,
+        amount_paid: lead.lead_fee_paid ? lead.lead_fee_amount : 0,
+        provider_name: isContactUnlocked ? lead.provider_name : "Pending Confirmation",
+        provider_contact: isContactUnlocked ? lead.provider_phone : "********",
+        provider_email: isContactUnlocked ? lead.provider_email : "********@*****.***",
+        listing_status: lead.listing_status,
+        category_name: lead.category_name,
+        status: lead.status,
+        payment_status: lead.lead_fee_paid ? 'confirmed' : 'pending',
+        is_contact_unlocked: isContactUnlocked,
+        purchased_at: lead.created_at,
+        unlocked_at: lead.contact_unlocked_at,
+        message: isContactUnlocked 
+          ? '✅ Payment confirmed! Contact information unlocked.'
+          : '⏳ Payment pending. Contact info will be unlocked after admin confirms your payment.'
+      }
+    });
+  } catch (error) {
+    console.error('Lead details error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/leads/my', protect, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    
+    const result = await pool.query(`
+      SELECT 
+        l.id,
+        l.listing_id,
+        l.lead_fee_amount,
+        l.status,
+        l.created_at,
+        l.contact_unlocked_at,
+        l.lead_fee_paid,
+        l.provider_contact_unlocked,
+        l.provider_contact,
+        li.title as listing_title,
+        li.price as listing_price,
+        li.status as listing_status,
+        u.full_name as provider_name,
+        u.email as provider_email,
+        u.phone as provider_phone
+      FROM leads l
+      JOIN listings li ON l.listing_id = li.id
+      JOIN users u ON li.user_id = u.id
+      WHERE l.buyer_id = $1
+      ORDER BY l.created_at DESC
+    `, [userId]);
+    
+    const leads = result.rows.map(lead => {
+      const isContactUnlocked = lead.lead_fee_paid === true && lead.provider_contact_unlocked === true;
+      
+      return {
+        id: lead.id,
+        listing_id: lead.listing_id,
+        listing_title: lead.listing_title,
+        listing_price: parseFloat(lead.listing_price),
+        listing_status: lead.listing_status,
+        provider_name: lead.provider_name,
+        provider_email: isContactUnlocked ? lead.provider_email : '********@*****.***',
+        provider_contact: isContactUnlocked ? lead.provider_contact : '********',
+        lead_fee_amount: parseFloat(lead.lead_fee_amount),
+        amount_paid: lead.lead_fee_paid ? parseFloat(lead.lead_fee_amount) : 0,
+        status: lead.status,
+        payment_status: lead.lead_fee_paid ? 'confirmed' : 'pending',
+        created_at: lead.created_at,
+        contact_unlocked_at: lead.contact_unlocked_at,
+        is_contact_unlocked: isContactUnlocked,
+        status_message: isContactUnlocked 
+          ? '✅ Contact unlocked - You can now contact the provider'
+          : lead.lead_fee_paid 
+            ? '⏳ Payment confirmed - Admin will unlock contact soon'
+            : '💳 Payment pending - Complete payment to unlock contact'
+      };
+    });
+    
+    res.json({ success: true, leads: leads, count: leads.length });
+  } catch (error) {
+    console.error('Error fetching user leads:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// USER PROFILE ROUTES
+// ============================================
+
+app.get('/api/v1/users/:id/listings', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await pool.query(`
+      SELECT l.id, l.title, l.price, l.status, l.view_count, l.created_at,
+             mc.name as category_name
+      FROM listings l
+      JOIN main_categories mc ON l.main_category_id = mc.id
+      WHERE l.user_id = $1
+      ORDER BY l.created_at DESC
+    `, [id]);
+    
+    res.json({ success: true, listings: result.rows });
+  } catch (error) {
+    console.error('Error fetching user listings:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/users/me', protect, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    
+    const userResult = await pool.query(
+      'SELECT id, email, phone, full_name, user_type, is_verified, created_at, account_number FROM users WHERE id = $1',
+      [userId]
+    );
+    
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    
+    const user = userResult.rows[0];
+    
+    const profileResult = await pool.query(
+      'SELECT bio, province_id, district_id, sector, village, latitude, longitude FROM user_profiles WHERE user_id = $1',
+      [userId]
+    );
+    
+    const profile = profileResult.rows[0] || {};
+    const mergedUser = {
+      ...user,
+      bio: profile.bio || null,
+      province_id: profile.province_id || null,
+      district_id: profile.district_id || null,
+      sector: profile.sector || null,
+      village: profile.village || null,
+      latitude: profile.latitude ? parseFloat(profile.latitude) : null,
+      longitude: profile.longitude ? parseFloat(profile.longitude) : null,
+    };
+    
+    res.json({ success: true, user: mergedUser });
+  } catch (error) {
+    console.error('Get profile error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.put('/api/v1/users/me', protect, async (req, res) => {
+  try {
+    const { full_name, phone, bio, province_id, district_id, sector, village, latitude, longitude } = req.body;
+    
+    if (full_name || phone) {
+      await pool.query(
+        'UPDATE users SET full_name = COALESCE($1, full_name), phone = COALESCE($2, phone), updated_at = NOW() WHERE id = $3',
+        [full_name, phone, req.user.id]
+      );
+    }
+    
+    const profileExists = await pool.query('SELECT id FROM user_profiles WHERE user_id = $1', [req.user.id]);
+    
+    if (profileExists.rows.length === 0) {
+      await pool.query(`
+        INSERT INTO user_profiles (user_id, bio, province_id, district_id, sector, village, latitude, longitude)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [req.user.id, bio, province_id, district_id, sector, village, latitude, longitude]);
+    } else {
+      await pool.query(`
+        UPDATE user_profiles 
+        SET bio = COALESCE($1, bio),
+            province_id = COALESCE($2, province_id),
+            district_id = COALESCE($3, district_id),
+            sector = COALESCE($4, sector),
+            village = COALESCE($5, village),
+            latitude = COALESCE($6, latitude),
+            longitude = COALESCE($7, longitude),
+            updated_at = NOW()
+        WHERE user_id = $8
+      `, [bio, province_id, district_id, sector, village, latitude, longitude, req.user.id]);
+    }
+    
+    res.json({ success: true, message: 'Profile updated successfully' });
+  } catch (error) {
+    console.error('Update profile error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// ADMIN ROUTES (Simplified)
+// ============================================
+
+app.get('/api/v1/pricing', async (req, res) => {
+  try {
+    const pricing = await pool.query(`
+      SELECT 
+        mc.id as category_id, 
+        mc.name as category_name, 
+        mc.slug,
+        COALESCE(
+          (SELECT fee_amount FROM category_pricing 
+           WHERE main_category_id = mc.id AND pricing_type = 'listing_fee' AND is_active = true 
+           ORDER BY id DESC LIMIT 1), 0) as listing_fee,
+        COALESCE(
+          (SELECT fee_amount FROM category_pricing 
+           WHERE main_category_id = mc.id AND pricing_type = 'lead_fee' AND is_active = true 
+           ORDER BY id DESC LIMIT 1), 0) as lead_fee,
+        COALESCE(
+          (SELECT duration_days FROM category_pricing 
+           WHERE main_category_id = mc.id AND pricing_type = 'listing_fee' AND is_active = true 
+           ORDER BY id DESC LIMIT 1), 14) as duration_days
+      FROM main_categories mc
+      WHERE mc.is_active = true
+      ORDER BY mc.id
+    `);
+    res.json({ success: true, pricing: pricing.rows });
+  } catch (error) {
+    console.error('Pricing error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/admin/pending-listings', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`SELECT id, title, price, created_at, user_id, status FROM listings WHERE status = 'pending_payment' ORDER BY created_at DESC`);
+    res.json({ success: true, listings: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/v1/admin/confirm-listing-payment', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const { listing_id } = req.body;
+    
+    const result = await pool.query(
+      `UPDATE listings SET status = 'active', payment_status = 'completed' WHERE id = $1 RETURNING *`,
+      [listing_id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    res.json({ success: true, message: 'Payment confirmed! Listing is now live.', listing: result.rows[0] });
+  } catch (error) {
+    console.error('Confirm payment error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// ADMIN PAYMENT CONFIRMATION
+// ============================================
+
+/**
+ * GET /api/v1/admin/payments
+ * Get all payments for admin dashboard
+ */
+app.get('/api/v1/admin/payments', protect, restrictTo('super_admin', 'financial_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT 
+        p.id,
+        p.user_id,
+        p.listing_id,
+        p.lead_id,
+        p.payment_type,
+        p.amount::float as amount,
+        p.phone_number,
+        p.tx_ref,
+        p.transaction_id,
+        p.status,
+        p.paid_at,
+        p.created_at,
+        u.full_name as user_name,
+        u.email as user_email,
+        l.title as listing_title
+      FROM payments p
+      LEFT JOIN users u ON p.user_id = u.id
+      LEFT JOIN listings l ON p.listing_id = l.id
+      ORDER BY p.created_at DESC
+    `);
+    
+    res.json({
+      success: true,
+      payments: result.rows,
+      count: result.rows.length
+    });
+    
+  } catch (error) {
+    console.error('Admin payments error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * GET /api/v1/admin/payments/stats
+ * Get payment statistics for admin dashboard
+ */
+app.get('/api/v1/admin/payments/stats', protect, restrictTo('super_admin', 'financial_admin'), async (req, res) => {
+  try {
+    const stats = await pool.query(`
+      SELECT 
+        COUNT(*) as total_payments,
+        SUM(CASE WHEN status = 'successful' THEN 1 ELSE 0 END) as successful_count,
+        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending_count,
+        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_count,
+        COALESCE(SUM(CASE WHEN status = 'successful' THEN amount::float ELSE 0 END), 0) as total_revenue,
+        COALESCE(SUM(CASE WHEN payment_type = 'listing_fee' AND status = 'successful' THEN amount::float ELSE 0 END), 0) as listing_fee_revenue,
+        COALESCE(SUM(CASE WHEN payment_type = 'lead_fee' AND status = 'successful' THEN amount::float ELSE 0 END), 0) as lead_fee_revenue
+      FROM payments
+    `);
+    
+    // Monthly revenue
+    const monthlyRevenue = await pool.query(`
+      SELECT 
+        DATE_TRUNC('month', created_at) as month,
+        COALESCE(SUM(CASE WHEN status = 'successful' THEN amount::float ELSE 0 END), 0) as revenue,
+        COUNT(*) as payment_count
+      FROM payments
+      WHERE status = 'successful'
+      GROUP BY DATE_TRUNC('month', created_at)
+      ORDER BY month DESC
+      LIMIT 6
+    `);
+    
+    // Convert the monthly revenue months to strings for JSON
+    const formattedMonthlyRevenue = monthlyRevenue.rows.map(row => ({
+      ...row,
+      month: row.month ? new Date(row.month).toISOString() : null
+    }));
+    
+    res.json({
+      success: true,
+      stats: {
+        total_payments: parseInt(stats.rows[0].total_payments),
+        successful_count: parseInt(stats.rows[0].successful_count),
+        pending_count: parseInt(stats.rows[0].pending_count),
+        failed_count: parseInt(stats.rows[0].failed_count),
+        total_revenue: parseFloat(stats.rows[0].total_revenue),
+        listing_fee_revenue: parseFloat(stats.rows[0].listing_fee_revenue),
+        lead_fee_revenue: parseFloat(stats.rows[0].lead_fee_revenue)
+      },
+      monthly_revenue: formattedMonthlyRevenue
+    });
+    
+  } catch (error) {
+    console.error('Payment stats error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+/**
+ * PUT /api/v1/admin/payments/:id/confirm
+ * Confirm a pending payment (admin action)
+ */
+app.put('/api/v1/admin/payments/:id/confirm', protect, restrictTo('super_admin', 'financial_admin'), async (req, res) => {
+  try {
+    const paymentId = req.params.id;
+    
+    // Get payment details
+    const paymentResult = await pool.query(
+      'SELECT * FROM payments WHERE id = $1',
+      [paymentId]
+    );
+    
+    if (paymentResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Payment not found' });
+    }
+    
+    const payment = paymentResult.rows[0];
+    
+    // Only allow confirmation of pending payments
+    if (payment.status !== 'pending') {
+      return res.status(400).json({ success: false, message: `Payment already ${payment.status}` });
+    }
+    
+    // Update payment status to successful
+    await pool.query(`
+      UPDATE payments 
+      SET status = 'successful', 
+          paid_at = NOW(),
+          updated_at = NOW()
+      WHERE id = $1
+    `, [paymentId]);
+    
+    res.json({
+      success: true,
+      message: 'Payment confirmed successfully',
+      payment: {
+        id: payment.id,
+        status: 'successful',
+        paid_at: new Date().toISOString()
+      }
+    });
+    
+  } catch (error) {
+    console.error('Confirm payment error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+// ============================================
+// ADMIN DASHBOARD STATS
+// ============================================
+
+/**
+ * GET ADMIN DASHBOARD STATISTICS
+ * Super admin only
+ */
+app.get('/api/v1/admin/dashboard/stats', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const userCount = await pool.query('SELECT COUNT(*) FROM users');
+    const buyerCount = await pool.query("SELECT COUNT(*) FROM users WHERE user_type = 'buyer'");
+    const providerCount = await pool.query("SELECT COUNT(*) FROM users WHERE user_type = 'service_provider'");
+    const listingCount = await pool.query('SELECT COUNT(*) FROM listings');
+    const activeListings = await pool.query("SELECT COUNT(*) FROM listings WHERE status = 'active'");
+    const pendingListings = await pool.query("SELECT COUNT(*) FROM listings WHERE status = 'pending_activation'");
+    const leadCount = await pool.query('SELECT COUNT(*) FROM leads');
+
+    // Get revenue from payments table (not transactions)
+    const leadRevenue = await pool.query(
+      "SELECT COALESCE(SUM(amount),0) FROM payments WHERE payment_type = 'lead_fee' AND status = 'successful'"
+    );
+
+    const listingRevenue = await pool.query(
+      "SELECT COALESCE(SUM(amount),0) FROM payments WHERE payment_type = 'listing_fee' AND status = 'successful'"
+    );
+
+    const refunds = await pool.query(
+      "SELECT COALESCE(SUM(amount),0) FROM payments WHERE status = 'refunded'"
+    );
+
+    res.json({
+      success: true,
+      stats: {
+        total_users: parseInt(userCount.rows[0].count),
+        total_buyers: parseInt(buyerCount.rows[0].count),
+        total_providers: parseInt(providerCount.rows[0].count),
+        total_listings: parseInt(listingCount.rows[0].count),
+        active_listings: parseInt(activeListings.rows[0].count),
+        pending_listings: parseInt(pendingListings.rows[0].count),
+        total_leads: parseInt(leadCount.rows[0].count),
+        lead_revenue: parseFloat(leadRevenue.rows[0].coalesce),
+        listing_revenue: parseFloat(listingRevenue.rows[0].coalesce),
+        total_refunds: parseFloat(refunds.rows[0].coalesce)
+      }
+    });
+
+  } catch (error) {
+    console.error('Stats error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
+// ============================================
+// ADMIN USERS MANAGEMENT
+// ============================================
+
+/**
+ * GET ALL USERS (ADMIN)
+ */
+app.get('/api/v1/admin/users', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        u.id,
+        u.email,
+        u.phone,
+        u.full_name,
+        u.user_type,
+        u.is_verified,
+        u.is_active,
+        u.created_at,
+        COUNT(l.id) as total_listings
+      FROM users u
+      LEFT JOIN listings l ON l.user_id = u.id
+      GROUP BY u.id
+      ORDER BY u.created_at DESC
+    `);
+
+    res.json({ success: true, users: result.rows });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
+// ============================================
+// ADMIN LISTINGS MANAGEMENT
+// ============================================
+
+/**
+ * GET ALL LISTINGS (ADMIN)
+ */
+app.get('/api/v1/admin/listings', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT l.*, u.full_name, u.email, mc.name as category_name
+      FROM listings l
+      JOIN users u ON l.user_id = u.id
+      JOIN main_categories mc ON l.main_category_id = mc.id
+      ORDER BY l.created_at DESC
+    `);
+
+    res.json({ success: true, listings: result.rows });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
+/**
+ * MODERATE LISTING (APPROVE / REJECT)
+ */
+app.put('/api/v1/admin/listings/:id/moderate', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const { status, admin_notes } = req.body;
+
+    const result = await pool.query(`
+      UPDATE listings
+      SET status = $1,
+          admin_notes = $2,
+          updated_at = NOW()
+      WHERE id = $3
+      RETURNING *
+    `, [status, admin_notes, req.params.id]);
+
+    res.json({
+      success: true,
+      message: 'Listing updated',
+      listing: result.rows[0]
+    });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
+// ============================================
+// ADMIN PRICING MANAGEMENT
+// ============================================
+
+/**
+ * UPDATE CATEGORY PRICING
+ */
+app.put('/api/v1/admin/pricing/:categoryId', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const { listing_fee, lead_fee, duration_days } = req.body;
+
+    if (listing_fee !== undefined) {
+      await pool.query(`
+        INSERT INTO category_pricing (main_category_id, pricing_type, fee_amount, duration_days, updated_by)
+        VALUES ($1,'listing_fee',$2,$3,$4)
+        ON CONFLICT DO NOTHING
+      `, [req.params.categoryId, listing_fee, duration_days, req.user.id]);
+    }
+
+    if (lead_fee !== undefined) {
+      await pool.query(`
+        INSERT INTO category_pricing (main_category_id, pricing_type, fee_amount, updated_by)
+        VALUES ($1,'lead_fee',$2,$3)
+        ON CONFLICT DO NOTHING
+      `, [req.params.categoryId, lead_fee, req.user.id]);
+    }
+
+    res.json({ success: true, message: 'Pricing updated' });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
+// ============================================
+// ADMIN USER ACTIONS
+// ============================================
+
+app.put('/api/v1/admin/users/:id/verify', protect, restrictTo('super_admin'), async (req, res) => {
+  await pool.query(
+    'UPDATE users SET is_verified = true WHERE id = $1',
+    [req.params.id]
+  );
+
+  res.json({ success: true, message: 'User verified' });
+});
+
+app.put('/api/v1/admin/users/:id/suspend', protect, restrictTo('super_admin'), async (req, res) => {
+  await pool.query(
+    'UPDATE users SET is_active = false WHERE id = $1',
+    [req.params.id]
+  );
+
+  res.json({ success: true, message: 'User suspended' });
+});
+
+app.put('/api/v1/admin/users/:id/activate', protect, restrictTo('super_admin'), async (req, res) => {
+  await pool.query(
+    'UPDATE users SET is_active = true WHERE id = $1',
+    [req.params.id]
+  );
+
+  res.json({ success: true, message: 'User activated' });
+});
+
+
+// ============================================
+// CREATE ADMIN USER
+// ============================================
+
+app.post('/api/v1/admin/create-admin', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const { email, phone, password, full_name, admin_role } = req.body;
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const user = await pool.query(`
+      INSERT INTO users (
+        email, phone, password_hash, full_name, user_type, is_verified, is_active
+      )
+      VALUES ($1,$2,$3,$4,'commission_agent',true,true)
+      RETURNING id
+    `, [email, phone, hashedPassword, full_name]);
+
+    await pool.query(`
+      INSERT INTO user_roles (user_id, role, assigned_by)
+      VALUES ($1,$2,$3)
+    `, [user.rows[0].id, admin_role, req.user.id]);
+
+    res.json({ success: true, message: 'Admin created' });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * GET /api/v1/admin/payments - WITH PAGINATION
+ */
+app.get('/api/v1/admin/payments', protect, restrictTo('super_admin', 'financial_admin'), async (req, res) => {
+  try {
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const status = req.query.status;
+    const search = req.query.search;
+    const offset = (page - 1) * limit;
+    
+    let query = `
+      SELECT 
+        p.id,
+        p.user_id,
+        p.listing_id,
+        p.lead_id,
+        p.payment_type,
+        p.amount,
+        p.phone_number,
+        p.tx_ref,
+        p.transaction_id,
+        p.status,
+        p.paid_at,
+        p.created_at,
+        u.full_name as user_name,
+        u.email as user_email,
+        l.title as listing_title
+      FROM payments p
+      LEFT JOIN users u ON p.user_id = u.id
+      LEFT JOIN listings l ON p.listing_id = l.id
+      WHERE 1=1
+    `;
+    
+    let countQuery = 'SELECT COUNT(*) FROM payments p WHERE 1=1';
+    const params = [];
+    let paramIndex = 1;
+    
+    // Add status filter
+    if (status && status !== 'all') {
+      query += ` AND p.status = $${paramIndex}`;
+      countQuery += ` AND p.status = $${paramIndex}`;
+      params.push(status);
+      paramIndex++;
+    }
+    
+    // Add search filter
+    if (search && search.trim()) {
+      query += ` AND (u.full_name ILIKE $${paramIndex} OR u.email ILIKE $${paramIndex} OR l.title ILIKE $${paramIndex})`;
+      countQuery += ` AND (u.full_name ILIKE $${paramIndex} OR u.email ILIKE $${paramIndex} OR l.title ILIKE $${paramIndex})`;
+      params.push(`%${search}%`);
+      paramIndex++;
+    }
+    
+    query += ` ORDER BY p.created_at DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
+    params.push(limit, offset);
+    
+    const result = await pool.query(query, params);
+    
+    // Get total count
+    const countResult = await pool.query(countQuery, params.slice(0, -2));
+    const total = parseInt(countResult.rows[0].count);
+    
+    res.json({
+      success: true,
+      payments: result.rows,
+      pagination: {
+        page: page,
+        limit: limit,
+        total: total,
+        totalPages: Math.ceil(total / limit)
+      }
+    });
+    
+  } catch (error) {
+    console.error('Admin payments error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// 404 HANDLER
+// ============================================
+
+
+app.use('*', (req, res) => {
+  res.status(404).json({ success: false, message: `Cannot ${req.method} ${req.url}` });
+});
+
+// ============================================
+// START SERVER
+// ============================================
+
+app.listen(PORT, () => {
+  console.log(`\n🚀 Server running on http://localhost:${PORT}`);
+  console.log(`✅ Database: ${dbConnected ? 'Connected' : 'Disconnected'}\n`);
+});
+
+// Debug endpoint to check payment amounts
+app.get('/api/v1/admin/payments-debug', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT id, amount, amount::text as amount_text, payment_type, status
+      FROM payments 
+      WHERE status = 'successful'
+      LIMIT 10
+    `);
+    res.json({
+      success: true,
+      payments: result.rows
+    });
+  } catch (error) {
+    res.json({ error: error.message });
+  }
+});

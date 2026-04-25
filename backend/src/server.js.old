@@ -1,0 +1,397 @@
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const dotenv = require('dotenv');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { Pool } = require('pg');
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5001;
+
+// Database connection
+const pool = new Pool({
+  host: process.env.DB_HOST || 'localhost',
+  port: parseInt(process.env.DB_PORT || '5432'),
+  database: process.env.DB_NAME || 'mydb',
+  user: process.env.DB_USER || 'postgres',
+  password: process.env.DB_PASSWORD || 'postgres',
+});
+
+let dbConnected = false;
+
+async function testDatabaseConnection() {
+  try {
+    const client = await pool.connect();
+    await client.query('SELECT NOW()');
+    client.release();
+    dbConnected = true;
+    console.log('✅ Database connected successfully!');
+  } catch (err) {
+    dbConnected = false;
+    console.error('❌ Database connection error:', err.message);
+  }
+}
+
+testDatabaseConnection();
+
+// Middleware
+app.use(helmet());
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(morgan('dev'));
+
+// ============================================
+// AUTH MIDDLEWARE
+// ============================================
+
+const protect = async (req, res, next) => {
+  try {
+    let token;
+    
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+      token = req.headers.authorization.split(' ')[1];
+    }
+    
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Not authorized, no token' });
+    }
+    
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'connect250-secret-key');
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(401).json({ success: false, message: 'Not authorized, token failed' });
+  }
+};
+
+const restrictTo = (...roles) => {
+  return (req, res, next) => {
+    const userRoles = req.user.roles || [req.user.user_type];
+    const hasRole = roles.some(role => userRoles.includes(role));
+    
+    if (!hasRole) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    next();
+  };
+};
+
+// ============================================
+// PUBLIC ROUTES
+// ============================================
+
+app.get('/health', (req, res) => {
+  res.json({ success: true, status: 'ok', timestamp: new Date().toISOString(), database: dbConnected ? 'connected' : 'disconnected' });
+});
+
+app.get('/', (req, res) => {
+  res.json({ success: true, name: 'Connect250 API', version: '2.0.0' });
+});
+
+// ============================================
+// AUTH ROUTES
+// ============================================
+
+app.post('/api/v1/auth/register', async (req, res) => {
+  try {
+    const { email, phone, password, full_name, user_type } = req.body;
+    
+    const existingUser = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    if (existingUser.rows.length > 0) {
+      return res.status(400).json({ success: false, message: 'User already exists' });
+    }
+    
+    const hashedPassword = await bcrypt.hash(password, 10);
+    
+    const result = await pool.query(
+      `INSERT INTO users (email, phone, password_hash, full_name, user_type)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, email, full_name, user_type, created_at`,
+      [email, phone, hashedPassword, full_name, user_type || 'buyer']
+    );
+    
+    const user = result.rows[0];
+    
+    const token = jwt.sign(
+      { id: user.id, email: user.email, user_type: user.user_type },
+      process.env.JWT_SECRET || 'connect250-secret-key',
+      { expiresIn: '7d' }
+    );
+    
+    res.json({ success: true, message: 'Registration successful', user, token });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/v1/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    
+    const result = await pool.query(
+      'SELECT id, email, full_name, password_hash, user_type FROM users WHERE email = $1',
+      [email]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+    
+    const user = result.rows[0];
+    const isValid = await bcrypt.compare(password, user.password_hash);
+    
+    if (!isValid) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+    
+    const rolesResult = await pool.query('SELECT role FROM user_roles WHERE user_id = $1', [user.id]);
+    const roles = rolesResult.rows.map(r => r.role);
+    
+    const token = jwt.sign(
+      { id: user.id, email: user.email, user_type: user.user_type, roles: roles },
+      process.env.JWT_SECRET || 'connect250-secret-key',
+      { expiresIn: '7d' }
+    );
+    
+    res.json({
+      success: true,
+      message: 'Login successful',
+      token,
+      user: { id: user.id, email: user.email, full_name: user.full_name, user_type: user.user_type, roles: roles }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// USER PROFILE ROUTES (No wallet)
+// ============================================
+
+app.get('/api/v1/users/me', protect, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT u.id, u.email, u.phone, u.full_name, u.user_type, u.is_verified, u.created_at
+      FROM users u
+      WHERE u.id = $1
+    `, [req.user.id]);
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    
+    res.json({ success: true, user: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// LISTINGS ROUTES
+// ============================================
+
+app.get('/api/v1/listings', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT l.*, u.full_name as seller_name, mc.name as category_name
+      FROM listings l
+      LEFT JOIN users u ON l.user_id = u.id
+      LEFT JOIN main_categories mc ON l.main_category_id = mc.id
+      WHERE l.status = 'active'
+      ORDER BY l.created_at DESC
+      LIMIT 20
+    `);
+    res.json({ success: true, count: result.rows.length, listings: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/listings/:id', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT l.*, u.full_name as seller_name, u.id as seller_id, mc.name as category_name
+      FROM listings l
+      LEFT JOIN users u ON l.user_id = u.id
+      LEFT JOIN main_categories mc ON l.main_category_id = mc.id
+      WHERE l.id = $1
+    `, [req.params.id]);
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Listing not found' });
+    }
+    
+    await pool.query('UPDATE listings SET view_count = view_count + 1 WHERE id = $1', [req.params.id]);
+    res.json({ success: true, listing: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/v1/listings', protect, async (req, res) => {
+  try {
+    const { title, description, price, category_id, province_id, district_id, duration_days = 14 } = req.body;
+    const expires_at = new Date();
+    expires_at.setDate(expires_at.getDate() + duration_days);
+    
+    const result = await pool.query(
+      `INSERT INTO listings (user_id, main_category_id, title, description, price, province_id, district_id, duration_days, expires_at, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending_payment')
+       RETURNING *`,
+      [req.user.id, category_id, title, description, price, province_id, district_id, duration_days, expires_at]
+    );
+    
+    res.json({ success: true, message: 'Listing created successfully', listing: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// CATEGORIES & SUBCATEGORIES
+// ============================================
+
+app.get('/api/v1/categories', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT id, name, slug, icon FROM main_categories WHERE is_active = true');
+    res.json({ success: true, categories: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/categories/:categoryId/subcategories', async (req, res) => {
+  try {
+    const { categoryId } = req.params;
+    const result = await pool.query(
+      'SELECT id, name, slug FROM subcategories WHERE main_category_id = $1 AND is_active = true ORDER BY display_order',
+      [categoryId]
+    );
+    res.json({ success: true, subcategories: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// LOCATION ROUTES
+// ============================================
+
+app.get('/api/v1/locations/provinces', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT id, name, code FROM provinces ORDER BY name');
+    res.json({ success: true, provinces: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/api/v1/locations/provinces/:provinceId/districts', async (req, res) => {
+  try {
+    const { provinceId } = req.params;
+    const result = await pool.query(
+      'SELECT id, name, code FROM districts WHERE province_id = $1 ORDER BY name',
+      [provinceId]
+    );
+    res.json({ success: true, districts: result.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// PRICING API
+// ============================================
+
+app.get('/api/v1/pricing', async (req, res) => {
+  try {
+    const pricing = await pool.query(`
+      SELECT 
+        mc.id as category_id, mc.name as category_name, mc.slug,
+        COALESCE((SELECT fee_amount FROM category_pricing WHERE main_category_id = mc.id AND pricing_type = 'listing_fee' AND is_active = true LIMIT 1), 0) as listing_fee,
+        COALESCE((SELECT fee_amount FROM category_pricing WHERE main_category_id = mc.id AND pricing_type = 'lead_fee' AND is_active = true LIMIT 1), 0) as lead_fee,
+        COALESCE((SELECT duration_days FROM category_pricing WHERE main_category_id = mc.id AND pricing_type = 'listing_fee' AND is_active = true LIMIT 1), 14) as duration_days
+      FROM main_categories mc
+      WHERE mc.is_active = true
+      ORDER BY mc.display_order
+    `);
+    res.json({ success: true, pricing: pricing.rows });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============================================
+// PAYMENT ENDPOINTS
+// ============================================
+
+const ADMIN_MOMO_NUMBER = process.env.ADMIN_MOMO_NUMBER || '+250788888888';
+
+
+app.use('*', (req, res) => {
+  res.status(404).json({ success: false, message: `Cannot ${req.method} ${req.url}` });
+});
+
+
+// ============================================
+// ADMIN PAYMENT ENDPOINTS
+// ============================================
+
+// Get pending listings (admin only)
+app.get('/api/v1/admin/pending-listings', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, title, price, listing_fee_amount, created_at, user_id, status 
+       FROM listings 
+       WHERE status = 'pending_payment' 
+       ORDER BY created_at DESC`
+    );
+    res.json({ success: true, listings: result.rows });
+  } catch (error) {
+    console.error('Pending listings error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Confirm payment and activate listing
+app.post('/api/v1/admin/confirm-listing-payment', protect, restrictTo('super_admin'), async (req, res) => {
+  try {
+    const { listing_id } = req.body;
+    
+    await pool.query(
+      `UPDATE listings 
+       SET status = 'active', listing_fee_paid = true, listing_fee_paid_at = NOW() 
+       WHERE id = $1`,
+      [listing_id]
+    );
+    
+    res.json({ 
+      success: true, 
+      message: 'Payment confirmed! Listing is now live.'
+    });
+  } catch (error) {
+    console.error('Confirm payment error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+console.log('   GET    /api/v1/admin/pending-listings');
+console.log('   POST   /api/v1/admin/confirm-listing-payment');
+
+// ============================================
+// START SERVER
+// ============================================
+
+app.listen(PORT, () => {
+  console.log('\n=================================');
+  console.log('🚀 Connect250 API Server');
+  console.log('=================================');
+  console.log(`✅ Server running on: http://localhost:${PORT}`);
+  console.log(`✅ Database: ${dbConnected ? 'Connected' : 'Disconnected'}`);
+  console.log('=================================\n');
+});
+
